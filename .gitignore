@@ -1,0 +1,19 @@
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# dependencies & builds
+node_modules/
+dist/
+target/
+src-tauri/target/
+
+# local secrets & user data
+.env
+.env.*
+*.local
+exports/
+*.diary.md
+__pycache__/

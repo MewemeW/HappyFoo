@@ -1,0 +1,26 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "HappyFoo",
+  "version": "0.1.0",
+  "identifier": "io.github.mewemew.happyfoo",
+  "build": {
+    "beforeDevCommand": "npm run dev -- --port 5291",
+    "devUrl": "http://localhost:5291",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "macOSPrivateApi": true,
+    "windows": [],
+    "security": { "csp": null }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["app", "dmg", "nsis"],
+    "category": "Lifestyle",
+    "license": "MIT",
+    "shortDescription": "A hand-drawn desktop pet",
+    "longDescription": "A hand-drawn desktop pet (Mitten the cat and Bingo the dog) for health reminders, off-work plans, holiday calendar, festive effects, and mood diary.",
+    "icon": ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.icns", "icons/icon.ico"]
+  }
+}
