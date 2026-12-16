@@ -1,6 +1,6 @@
 /** The pet's portrait for briefs: the front-facing sitting line drawing, in the chosen line colour. */
-import mitten from '../../design/v3/traced/mitten.svg?raw';
-import bingo from '../../design/v3/traced/bingo.svg?raw';
+import mitten from '../petsv3/traced/mitten.svg?raw';
+import bingo from '../petsv3/traced/bingo.svg?raw';
 import type { PetId } from '../pets/types';
 
 const RAW: Record<PetId, string> = { 'mitten-ink': mitten, 'bingo-ink': bingo };
