@@ -122,8 +122,6 @@ HappyFoo 是免费开源应用，首次安装打开时系统可能会弹出安�
 - **报告问题：** [GitHub Issues](https://github.com/MewemeW/HappyFoo/issues)
 - **提建议 & 闲聊：** [GitHub Discussions](https://github.com/MewemeW/HappyFoo/discussions)
 
-遇到问题也可以在应用内打开 **设置 → 反馈**，一键复制基础环境信息附上。项目达到 30+ Stars 后将开放交流社群。
-
 ---
 
 <details>

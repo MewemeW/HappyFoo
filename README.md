@@ -122,8 +122,6 @@ First launch walks you through picking your pet, work hours, and holidays in abo
 - **Report a bug:** [GitHub Issues](https://github.com/MewemeW/HappyFoo/issues)
 - **Ideas & chat:** [GitHub Discussions](https://github.com/MewemeW/HappyFoo/discussions)
 
-You can also open **Settings → Feedback** in the app to copy basic device info when reporting an issue. Community chat groups will open once HappyFoo reaches 30+ stars.
-
 ---
 
 <details>
