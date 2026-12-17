@@ -1,12 +1,12 @@
 /** The settings panel: the same groups as the first-run wizard, plus data, hide key and feedback. */
 import { dataDir, isDesktop, openExternal, recentErrors, revealDataDir, systemInfo } from '../desktop/native';
-import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { appUpdater } from '../desktop/updater';
+import { useRef, useState, useSyncExternalStore } from 'react';
 import { PETS } from '../pets/specs';
 import { Store, type AppData, type Settings } from '../engine/store';
 import { countryLabel } from '../engine/holidays';
 import { dayKey } from '../engine/dates';
 import { COMMUNITY, PUBLIC_REPO_READY, buildIssueUrl, discussionsUrl } from '../engine/links';
-import { checkForUpdate } from '../engine/updater';
 import { isEn, joinList, t } from '../i18n';
 import { Choice, Panel, Toggle, download } from './hand';
 import { Countries, Festivals, HideKey, MarkedFestivals, NotifyOptions, OffWork, PetPicker, Reminders, WorkHours } from './fields';
@@ -14,7 +14,7 @@ import { Countries, Festivals, HideKey, MarkedFestivals, NotifyOptions, OffWork,
 const SECTIONS = [
   { id: 'look', label: '形象' },
   { id: 'work', label: '工作时间' },
-  { id: 'health', label: '健康提醒' },
+  { id: 'reminders', label: '定时提醒' },
   { id: 'off', label: '下班' },
   { id: 'brief', label: '简报' },
   { id: 'days', label: '节假日与节日' },
@@ -64,7 +64,7 @@ export function SettingsPanel({
           <h3 className="set-h">{t(SECTIONS.find((x) => x.id === sec)!.label)}</h3>
           {sec === 'look' ? <PetPicker s={s} set={set} /> : null}
           {sec === 'work' ? <WorkHours s={s} set={set} /> : null}
-          {sec === 'health' ? (
+          {sec === 'reminders' ? (
             <>
               <Reminders s={s} set={set} />
               <NotifyOptions s={s} set={set} />
@@ -107,22 +107,12 @@ function GeneralSection({
   name: string;
   autostartError?: string | null;
 }) {
-  const [checkState, setCheckState] = useState<'idle' | 'checking' | 'latest' | 'unavailable' | { version: string; url: string }>('idle');
-  const alive = useRef(true);
-  useEffect(() => {
-    alive.current = true;
-    return () => {
-      alive.current = false;
-    };
-  }, []);
+  const checkState = useSyncExternalStore(appUpdater.subscribe, appUpdater.getSnapshot);
+  const busy = checkState.status === 'checking' || checkState.status === 'downloading' || checkState.status === 'installing';
 
-  const runCheck = async () => {
-    setCheckState('checking');
+  const runCheck = () => {
     const current = isDesktop ? systemInfo?.version || '0.1.0' : VERSION;
-    const res = await checkForUpdate(current);
-    if (!alive.current) return;
-    if (res.status === 'available') setCheckState({ version: res.version, url: res.url });
-    else setCheckState(res.status);
+    void appUpdater.check(current);
   };
 
   return (
@@ -139,30 +129,68 @@ function GeneralSection({
         {t('启动时检查新版本（只访问 GitHub Releases，有新版本时提示你，不会自动安装）', { name })}
       </Toggle>
       <div className="f-row wrap">
-        <button type="button" className="btn" disabled={checkState === 'checking'} onClick={() => void runCheck()}>
-          {checkState === 'checking' ? t('检查中…') : t('立即检查')}
+        <button type="button" className="btn" disabled={busy} onClick={runCheck}>
+          {checkState.status === 'checking' ? t('检查中…') : t('立即检查')}
         </button>
-        {checkState === 'latest' ? (
+        {checkState.status === 'latest' ? (
           <span className="f-dash" role="status">
             {t('已是最新版本')}
           </span>
         ) : null}
-        {checkState === 'unavailable' ? (
+        {checkState.status === 'unavailable' ? (
           <span className="f-dash" role="status">
             {t('暂时连不上 GitHub Releases')}
           </span>
         ) : null}
-        {typeof checkState === 'object' ? (
+        {checkState.status === 'available' ? (
           <>
             <span className="f-dash" role="status">
               {t('有新版本 v{ver}', { ver: checkState.version })}
             </span>
-            <button type="button" className="btn primary" onClick={() => void openExternal(checkState.url).catch(() => {})}>
+            {checkState.canInstall ? (
+              <>
+                <button type="button" className="btn primary" onClick={() => void appUpdater.install()}>
+                  {t('立即更新')}
+                </button>
+                <button type="button" className="link" onClick={() => void openExternal(checkState.url).catch(() => {})}>
+                  {t('发布页')}
+                </button>
+              </>
+            ) : (
+              <button type="button" className="btn primary" onClick={() => void openExternal(checkState.url).catch(() => {})}>
+                {t('去下载')}
+              </button>
+            )}
+          </>
+        ) : null}
+        {checkState.status === 'downloading' ? (
+          <span className="f-dash" role="status">
+            {checkState.progress !== null
+              ? t('正在下载 v{ver}（{pct}%）…', { ver: checkState.version, pct: checkState.progress })
+              : t('正在下载 v{ver}…', { ver: checkState.version })}
+          </span>
+        ) : null}
+        {checkState.status === 'installing' ? (
+          <span className="f-dash" role="status">
+            {t('正在安装并重启…')}
+          </span>
+        ) : null}
+        {checkState.status === 'error' ? (
+          <>
+            <button type="button" className="btn primary" onClick={() => void appUpdater.install()}>
+              {t('重试')}
+            </button>
+            <button type="button" className="btn" onClick={() => void openExternal(checkState.url).catch(() => {})}>
               {t('去下载')}
             </button>
           </>
         ) : null}
       </div>
+      {checkState.status === 'error' ? (
+        <p className="f-warn" role="alert">
+          {t('更新失败，可以重试或去发布页手动下载。')}
+        </p>
+      ) : null}
       <div className="f-row">
         <span className="f-label">{t('外观')}</span>
         <Choice

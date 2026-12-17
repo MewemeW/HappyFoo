@@ -155,7 +155,7 @@ const en: Record<string, string> = {
   '{span}（到今天）': '{span} (so far)',
   '这段时间还没有记录。': 'Nothing recorded yet.',
   '每日统计没有打开，这里只有心情。设置 → 数据里可以打开。': 'Daily numbers are switched off, so this shows moods only. Turn them on in Settings → Data.',
-  '健康': 'Health',
+  '提醒@@brief': 'Reminders',
   '陪伴': 'Together',
   '生活': 'Life',
   '写了 {n} 天日记：{list}。': 'Diary written on {n} days: {list}.',

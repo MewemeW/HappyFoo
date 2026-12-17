@@ -105,6 +105,32 @@ async fn open_external(url: String) -> Result<(), String> {
         .map_err(|e| format!("open external task failed: {e}"))?
 }
 
+fn compile_time_updater_pubkey() -> Option<&'static str> {
+    option_env!("TAURI_SIGNING_PUBLIC_KEY")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn has_updater_pubkey(app: &AppHandle) -> bool {
+    if compile_time_updater_pubkey().is_some() {
+        return true;
+    }
+    app.config()
+        .plugins
+        .0
+        .get("updater")
+        .and_then(|v| v.get("pubkey"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+}
+
+/// Reports whether this build has a signing public key configured for in-app updates.
+#[tauri::command]
+fn updater_ready(app: AppHandle) -> bool {
+    has_updater_pubkey(&app)
+}
+
 // ---------- window ----------
 
 #[tauri::command]
@@ -184,8 +210,15 @@ fn watch(win: WebviewWindow) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let mut updater = tauri_plugin_updater::Builder::new();
+    if let Some(pk) = compile_time_updater_pubkey() {
+        updater = updater.pubkey(pk);
+    }
+
     tauri::Builder::default()
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
+        .plugin(updater.build())
         .invoke_handler(tauri::generate_handler![
             data_load,
             data_save,
@@ -197,6 +230,7 @@ pub fn run() {
             get_autostart,
             set_autostart,
             open_external,
+            updater_ready,
         ])
         .setup(|app| {
             // a pet, not a document app: no Dock icon, no app switcher entry; the paw lives in the menu bar

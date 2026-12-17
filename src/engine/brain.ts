@@ -26,12 +26,20 @@ export interface Action {
   buttons?: BubbleBtn[];
   sign?: string;
   endsAtReal?: number;
+  /** clock time (ms) after which this bubble is stale: it is taken down, or dropped from the queue, unanswered */
+  expiresAt?: number;
   /** the health reminders this bubble covers: all those sharing one interval */
   reminderIds?: string[];
   /** their shared interval (minutes), which is also the key of their schedule */
   reminderEvery?: number;
   /** update release info for kind === 'update' */
-  update?: { version: string; url: string };
+  update?: {
+    version: string;
+    url: string;
+    canInstall?: boolean;
+    phase?: 'prompt' | 'downloading' | 'installing' | 'error';
+    progress?: number | null;
+  };
   /** shift start date (YYYY-MM-DD) for off-work notices, so late dismissal still opens that shift's diary */
   shiftDay?: string;
   /** a click on the pet: how worked up it is (1 = first poke … 4 = had enough), and which poke
@@ -87,6 +95,8 @@ const reminderBtns = (): BubbleBtn[] => [
 ];
 
 const MIN = 60_000;
+/** The "off work soon" notice waits this long for 知道了; after that the moment has passed and it goes away. */
+const PRE_ACK_MS = 5 * MIN;
 /** Without input for longer than this during work, reminder timers pause and restart on return (§4). */
 const LONG_IDLE_MS = 15 * MIN;
 
@@ -165,6 +175,7 @@ export class Brain {
   private listeners = new Set<() => void>();
   private alertListeners = new Set<(action: Action) => void>();
   private openUrlListeners = new Set<(url: string) => void>();
+  private installUpdateListeners = new Set<() => void>();
   private updateNotified = false;
   private dismissedUpdates = new Set<string>();
   private snap!: Snapshot;
@@ -230,6 +241,12 @@ export class Brain {
       this.openUrlListeners.delete(fn);
     };
   };
+  onInstallUpdate = (fn: () => void) => {
+    this.installUpdateListeners.add(fn);
+    return () => {
+      this.installUpdateListeners.delete(fn);
+    };
+  };
   getSnapshot = () => this.snap;
   private emit() {
     this.build();
@@ -251,7 +268,19 @@ export class Brain {
   private isQuiet() {
     return this.isHidden() || this.fullscreen || this.locked;
   }
+  /** Takes down (or drops from the queue) bubbles whose moment has passed without an answer. */
+  private dropStale(now: number) {
+    const stale = (a: Action) => a.expiresAt !== undefined && now >= a.expiresAt;
+    if (this.action && stale(this.action)) {
+      if (this.action.kind === 'offwork-pre') this.addLog(now, '下班倒计时没点「知道了」，已过时');
+      this.action = null;
+    }
+    const before = this.queue.length;
+    this.queue = this.queue.filter((a) => !stale(a));
+    if (this.queue.length !== before) this.addLog(now, '过时的提醒不再补发');
+  }
   private flushQueue() {
+    this.dropStale(this.clock.now());
     if (this.busy || this.isQuiet() || this.action || !this.queue.length) return;
     const next = this.queue.shift()!;
     this.action = next;
@@ -422,13 +451,20 @@ export class Brain {
     if (!todos.length) return null;
     return fillPlans(pick(this.cfg.offTemplates[this.species]), joinList(todos));
   }
-  private preAction(key = this.shiftKey(this.clock.now())): Action {
+  /** When the pre-off notice stops waiting: {@link PRE_ACK_MS} after it is due, and never past the off-work time. */
+  private preExpiry(key: string) {
+    const cfg = this.cfg;
+    const shift = shiftWindow(key, cfg.workStart, cfg.workEnd);
+    if (!shift) return undefined;
+    return Math.min(shift.end, shift.end - cfg.offLeadMin * MIN + PRE_ACK_MS);
+  }
+  private preAction(key = this.shiftKey(this.clock.now()), expiresAt = this.preExpiry(key)): Action {
     const lead = this.cfg.offLeadMin;
     const sp = this.species;
     const lines = [L().pre[sp](lead)];
     const t = this.todoLine(key);
     if (t) lines.push(t);
-    return { kind: 'offwork-pre', pose: 'sign', sign: L().signPre, lines, buttons: [{ id: 'ok', label: L().preOk[sp] }] };
+    return { kind: 'offwork-pre', pose: 'sign', sign: L().signPre, lines, buttons: [{ id: 'ok', label: L().preOk[sp] }], expiresAt };
   }
   private offAction(key = this.shiftKey(this.clock.now())): Action {
     const sp = this.species;
@@ -440,8 +476,48 @@ export class Brain {
     if (this.fight >= MIN) lines.push(L().fought[sp](fmtDuration(this.fight)));
     return { kind: 'offwork', pose: 'sign', sign: L().signOff, shiftDay: key, lines, buttons: [{ id: 'ok', label: L().offOk[sp] }] };
   }
-  private updateAction(version: string, url: string): Action {
+  private updateAction(info: NonNullable<Action['update']>): Action {
+    const { version, url, canInstall, phase = 'prompt', progress = null } = info;
     const sp = this.species;
+    if (phase === 'downloading') {
+      const pct = progress !== null ? ` (${progress}%)` : '';
+      const pctZh = progress !== null ? `（${progress}%）` : '';
+      const line = isEn() ? `Downloading v${version}${pct}…` : `正在下载 v${version}${pctZh}…`;
+      return {
+        kind: 'update',
+        pose: 'sign',
+        sign: isEn() ? 'UPDATE' : '更新中',
+        update: { version, url, canInstall: true, phase, progress },
+        lines: [line],
+      };
+    }
+    if (phase === 'installing') {
+      const line = isEn() ? 'Installing update and restarting…' : '正在安装并重启…';
+      return {
+        kind: 'update',
+        pose: 'sign',
+        sign: isEn() ? 'UPDATE' : '更新中',
+        update: { version, url, canInstall: true, phase },
+        lines: [line],
+      };
+    }
+    if (phase === 'error') {
+      const line = isEn()
+        ? 'Update failed. Try again or download it from GitHub Releases.'
+        : '更新没成功，可以重试或去发布页下载。';
+      return {
+        kind: 'update',
+        pose: 'sign',
+        sign: isEn() ? 'NEW' : '新版本',
+        update: { version, url, canInstall: true, phase },
+        lines: [line],
+        buttons: [
+          { id: 'install', label: isEn() ? 'Retry' : '重试' },
+          { id: 'open', label: isEn() ? 'Download' : '去下载' },
+          { id: 'later', label: isEn() ? 'Later' : '先不了' },
+        ],
+      };
+    }
     const line = isEn()
       ? sp === 'cat'
         ? `v${version} is out. Up to you.`
@@ -453,24 +529,48 @@ export class Brain {
       kind: 'update',
       pose: 'sign',
       sign: isEn() ? 'NEW' : '新版本',
-      update: { version, url },
+      update: { version, url, canInstall, phase: 'prompt' },
       lines: [line],
-      buttons: [
-        { id: 'open', label: isEn() ? 'View release' : '查看新版本' },
-        { id: 'later', label: isEn() ? 'Later' : '先不了' },
-      ],
+      buttons: canInstall
+        ? [
+            { id: 'install', label: isEn() ? 'Update now' : '立即更新' },
+            { id: 'later', label: isEn() ? 'Later' : '先不了' },
+          ]
+        : [
+            { id: 'open', label: isEn() ? 'View release' : '查看新版本' },
+            { id: 'later', label: isEn() ? 'Later' : '先不了' },
+          ],
     };
   }
   /** Offers an update sign+bubble at most once per session and never for a dismissed version (Q40). */
-  notifyUpdate(info: { version: string; url: string }) {
+  notifyUpdate(info: { version: string; url: string; canInstall?: boolean }) {
     const version = info.version.trim().replace(/^[vV]/, '');
     const url = info.url.trim();
     if (!version || !url.startsWith('https://')) return false;
     if (this.updateNotified || this.dismissedUpdates.has(version)) return false;
     this.updateNotified = true;
-    this.offer(this.updateAction(version, url), this.clock.now(), `发现新版本 v${version}`);
+    this.offer(this.updateAction({ version, url, canInstall: info.canInstall }), this.clock.now(), `发现新版本 v${version}`);
     this.emit();
     return true;
+  }
+  /** Updates an active in-app update bubble with live download/install progress or error state. */
+  setUpdateProgress(info: { version: string; url: string; phase: 'downloading' | 'installing' | 'error'; progress?: number | null }) {
+    const version = info.version.trim().replace(/^[vV]/, '');
+    const url = info.url.trim();
+    if (!version || !url.startsWith('https://')) return;
+    if (this.action?.kind !== 'update') return;
+    this.action = this.updateAction({
+      version,
+      url,
+      canInstall: true,
+      phase: info.phase,
+      progress: info.progress ?? null,
+    });
+    this.emit();
+  }
+  /** Bubbles that must not be overwritten by incoming reminders (interactive prompts or an active update). */
+  private hasStickyAction() {
+    return Boolean(this.action?.buttons || this.action?.kind === 'update');
   }
   /** Off-work and calendar notices are never dropped: they wait while hidden/fullscreen/locked or behind another bubble. */
   private offer(a: Action, now: number, label: string) {
@@ -478,7 +578,7 @@ export class Brain {
       this.queue.push(a);
       const why = this.isHidden() ? '隐身中' : this.locked ? '锁屏中' : '全屏中';
       this.addLog(now, `${why}，「${label}」先存着，恢复后再出现`);
-    } else if (this.busy || this.action?.buttons) {
+    } else if (this.busy || this.hasStickyAction()) {
       this.queue.push(a);
     } else {
       this.action = a;
@@ -536,6 +636,7 @@ export class Brain {
       this.tiredPrompted = false;
     }
 
+    this.dropStale(now);
     if (this.action?.endsAtReal && real > this.action.endsAtReal) {
       if (this.action.kind === 'offwork') this.askDiary(now, this.action.shiftDay);
       this.action = this.action.visit?.next ?? null;
@@ -564,7 +665,7 @@ export class Brain {
           if (hidden || this.fullscreen) {
             this.due[k] = now + every * MIN;
             this.addLog(now, `${hidden ? '隐身中' : '全屏中'}，静默跳过「${this.labelsOf(ids)}」`);
-          } else if (this.action?.buttons) {
+          } else if (this.hasStickyAction()) {
             this.due[k] = now + MIN; // try again in a minute
           } else {
             this.due[k] = now + every * MIN;
@@ -586,7 +687,7 @@ export class Brain {
         } else if (hidden || this.fullscreen) {
           this.lunchDone = true;
           this.addLog(now, `${hidden ? '隐身中' : '全屏中'}，静默跳过「吃饭」`);
-        } else if (this.action?.buttons) {
+        } else if (this.hasStickyAction()) {
           this.lunchSnooze = now + MIN;
         } else {
           this.lunchDone = true;
@@ -600,7 +701,9 @@ export class Brain {
       if (shift && this.isWorkdayKey(sKey)) {
         const off = shift.end;
         const grace = shiftGraceMs(cfg.workStart, cfg.workEnd);
-        if (!this.preDone && now >= off - cfg.offLeadMin * MIN && now < off) {
+        // the pre-off notice has a short window: past it (e.g. the app starts late) it is not given at all
+        const preAt = off - cfg.offLeadMin * MIN;
+        if (!this.preDone && now >= preAt && now < Math.min(off, preAt + PRE_ACK_MS)) {
           this.preDone = true;
           this.offer(this.preAction(sKey), now, '下班倒计时');
         }
@@ -701,7 +804,14 @@ export class Brain {
   }
 
   private canVisit() {
-    return !this.isHidden() && !this.busy && !this.locked && !this.action?.buttons && this.action?.kind !== 'offwork';
+    return (
+      !this.isHidden() &&
+      !this.busy &&
+      !this.locked &&
+      !this.action?.buttons &&
+      this.action?.kind !== 'offwork' &&
+      this.action?.kind !== 'update'
+    );
   }
 
   invite() {
@@ -791,6 +901,13 @@ export class Brain {
         this.streak = Math.max(0, (this.cfg.tiredAfterMin - 10) * MIN);
       }
     } else if (a.kind === 'update' && a.update) {
+      if (id === 'install') {
+        this.addLog(now, `开始更新 v${a.update.version}`);
+        this.action = this.updateAction({ ...a.update, canInstall: true, phase: 'downloading', progress: null });
+        this.emit();
+        this.installUpdateListeners.forEach((f) => f());
+        return;
+      }
       this.dismissedUpdates.add(a.update.version);
       if (id === 'open') {
         const url = a.update.url;
@@ -806,6 +923,7 @@ export class Brain {
       }
     }
     if (a.kind === 'offwork') this.askDiary(now, a.shiftDay);
+    this.dropStale(now);
     const next = this.isQuiet() ? null : (this.queue.shift() ?? null);
     // Done → a short happy reaction in body language (tail up / wag), no words.
     this.action = next ?? (id === 'done' && !this.isQuiet() ? { kind: 'react', pose: 'react', endsAtReal: performance.now() + 1800 } : null);
@@ -860,7 +978,7 @@ export class Brain {
     if (was === nowHidden) return;
     const now = this.clock.now();
     this.addLog(now, nowHidden ? '一键隐身' : '恢复显示');
-    if (nowHidden && this.action && !this.action.buttons) this.action = null;
+    if (nowHidden && this.action && !this.action.buttons && this.action.kind !== 'update') this.action = null;
     if (!nowHidden) this.flushQueue();
     this.emit();
   }
@@ -872,7 +990,7 @@ export class Brain {
     if (was === nowHidden) return;
     const now = this.clock.now();
     this.addLog(now, nowHidden ? '开会中，自动隐身' : '会议结束，恢复显示');
-    if (nowHidden && this.action && !this.action.buttons) this.action = null;
+    if (nowHidden && this.action && !this.action.buttons && this.action.kind !== 'update') this.action = null;
     if (!nowHidden) this.flushQueue();
     this.emit();
   }
@@ -890,7 +1008,7 @@ export class Brain {
       this.tiredPrompted = false;
       this.longIdle = false;
       this.lastInputReal = -1e9;
-      if (this.action && !this.action.buttons) this.action = null;
+      if (this.action && !this.action.buttons && this.action.kind !== 'update') this.action = null;
       this.addLog(now, '锁屏，暂停计时');
     } else {
       this.lastSim = now;
@@ -914,7 +1032,7 @@ export class Brain {
     this.fullscreen = fullscreen;
     const now = this.clock.now();
     if (fullscreen) {
-      if (this.action && !this.action.buttons) this.action = null;
+      if (this.action && !this.action.buttons && this.action.kind !== 'update') this.action = null;
       this.addLog(now, '全屏中，自动静默');
     } else {
       this.deferAmbientTimers(now);
@@ -971,9 +1089,9 @@ export class Brain {
     const a = this.action;
     if (a?.kind === 'reminder' && a.reminderIds && a.reminderEvery) this.action = this.reminderAction(a.reminderIds, a.reminderEvery) ?? a;
     else if (a?.kind === 'lunch') this.action = this.lunchAction();
-    else if (a?.kind === 'offwork-pre') this.action = this.preAction();
+    else if (a?.kind === 'offwork-pre') this.action = this.preAction(undefined, a.expiresAt);
     else if (a?.kind === 'offwork') this.action = this.offAction(a.shiftDay);
-    else if (a?.kind === 'update' && a.update) this.action = this.updateAction(a.update.version, a.update.url);
+    else if (a?.kind === 'update' && a.update) this.action = this.updateAction(a.update);
     this.emit();
   }
 

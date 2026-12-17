@@ -11,7 +11,7 @@ import { Countries, PetPicker, Reminders, TodoEditor, WorkHours } from './fields
 const STEPS = [
   { title: '选一只宠物', sub: '同一时间桌面上只有一只，之后随时可以换。' },
   { title: '工作时间', sub: '只在工作时间提醒，到点提醒你下班。' },
-  { title: '健康提醒', sub: '吃饭、喝水、起身、踮脚，间隔都可以改。' },
+  { title: '定时提醒', sub: '任何想按时做的事都可以加，默认项也能改间隔或删掉。' },
   { title: '下班想做的事', sub: '今天下班后想做什么？可以先不填。' },
   { title: '节假日', sub: '日历上显示哪些国家的节日。' },
 ];
@@ -98,7 +98,7 @@ export function Wizard({ initial, onFinish, onCancel }: { initial: Settings; onF
                 <span className="tm-label">{t('好了，接下来是这样：')}</span>
                 <p>
                   {t('工作时间 {start}–{end}，午休 {l0}–{l1}；', { name, start: s.workStart, end: endLabel, l0: l0Label, l1: l1Label })}
-                  {joinList(s.reminders.filter((r) => r.on).map((r) => t('{label}每 {n} 分钟', { label: r.label, n: r.everyMin }))) || t('不做健康提醒')}
+                  {joinList(s.reminders.filter((r) => r.on).map((r) => t('{label}每 {n} 分钟', { label: r.label, n: r.everyMin }))) || t('不设重复提醒')}
                   {s.lunchRemind ? t('，{time} 提醒吃饭', { time: s.lunch[0] }) : ''}
                   {t('；节假日按{country}。', { country: countryLabel(s.mainCountry) })}
                 </p>

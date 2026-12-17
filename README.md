@@ -4,7 +4,7 @@
 
 # HappyFoo
 
-**A hand-drawn desktop pet that reminds you to drink water, stretch, and log off on time (macOS & Windows)**
+**A hand-drawn desktop pet for custom reminders, quiet company, and logging off on time (macOS & Windows)**
 
 [![Latest Release](https://img.shields.io/github/v/release/MewemeW/HappyFoo?label=Latest%20Release)](https://github.com/MewemeW/HappyFoo/releases/latest)
 [![macOS & Windows](https://img.shields.io/badge/Platform-macOS%20%26%20Windows-lightgrey.svg)](https://github.com/MewemeW/HappyFoo/releases/latest)
@@ -62,9 +62,9 @@ HappyFoo is a free open-source app, so your computer may ask you to confirm the 
       Click to poke, or gently stroke their head, chin, or tail. <strong>Press &amp; hold</strong> (or right-click → <em>Spend time together</em>) to chat or play mini-games like feather wand, fetch, hide &amp; seek, and guess the paw.</p>
     </td>
     <td width="50%" valign="top">
-      <img src="assets/readme/feat-work-en.gif" width="100%" alt="Work-hour health reminders and side-by-side focus on a tiny laptop" />
-      <p><strong>Health Reminders &amp; Side-by-Side Focus</strong><br />
-      Set your work hours and reminders in <em>Settings</em> for water, stretching, and lunch (stays quiet on breaks and holidays). Stay focused and your pet pulls up a tiny laptop to work beside you.</p>
+      <img src="assets/readme/feat-work-en.gif" width="100%" alt="Custom work-hour reminders and side-by-side focus on a tiny laptop" />
+      <p><strong>Custom Reminders</strong><br />
+      Set your work hours and customize any reminder you want in <em>Settings</em> — water, lunch, meds, emails, or any routine, with your own intervals and lines (quiet on breaks and holidays). Stay focused and your pet pulls up a tiny laptop to work beside you.</p>
     </td>
   </tr>
   <tr>

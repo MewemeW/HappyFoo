@@ -18,6 +18,11 @@ export function releasesUrl(repo = PUBLIC_REPO): string {
   return `${repoUrl(repo)}/releases/latest`;
 }
 
+export function releaseTagUrl(version: string, repo = PUBLIC_REPO): string {
+  const clean = version.trim().replace(/^[vV]/, '');
+  return clean ? `${repoUrl(repo)}/releases/tag/v${encodeURIComponent(clean)}` : releasesUrl(repo);
+}
+
 export function discussionsUrl(repo = PUBLIC_REPO): string {
   return `${repoUrl(repo)}/discussions`;
 }

@@ -12,9 +12,9 @@ import { TrayIcon } from '@tauri-apps/api/tray';
 import { Menu as NativeMenu, MenuItem as NativeItem, PredefinedMenuItem } from '@tauri-apps/api/menu';
 import { register, unregister } from '@tauri-apps/plugin-global-shortcut';
 import type { Brain } from '../engine/brain';
-import { checkForUpdate } from '../engine/updater';
 import { t } from '../i18n';
 import { petMenu } from '../ui/Menu';
+import { appUpdater } from './updater';
 import {
   getAutostart,
   isDesktop,
@@ -180,9 +180,31 @@ function useAutostart(autostart: boolean, setupDone: boolean, enabled: boolean):
   return error;
 }
 
-/** Runs one delayed GitHub Releases check on desktop startup when enabled (Q40). */
+/** Runs one delayed update check on desktop startup when enabled (Q40), and wires pet-bubble one-click install. */
 function useUpdateCheck(brain: Brain, checkUpdates: boolean, setupDone: boolean, enabled: boolean) {
   const checkedRef = useRef(false);
+  useEffect(() => {
+    if (!enabled) return;
+    const offInstall = brain.onInstallUpdate(() => {
+      void appUpdater.install();
+    });
+    const offState = appUpdater.subscribe(() => {
+      const st = appUpdater.getSnapshot();
+      if (st.status === 'downloading' || st.status === 'installing' || st.status === 'error') {
+        brain.setUpdateProgress({
+          version: st.version,
+          url: st.url,
+          phase: st.status,
+          progress: st.status === 'downloading' ? st.progress : null,
+        });
+      }
+    });
+    return () => {
+      offInstall();
+      offState();
+    };
+  }, [brain, enabled]);
+
   useEffect(() => {
     if (!enabled || !setupDone || !checkUpdates || checkedRef.current) return;
     let live = true;
@@ -190,9 +212,9 @@ function useUpdateCheck(brain: Brain, checkUpdates: boolean, setupDone: boolean,
       if (!live || checkedRef.current) return;
       checkedRef.current = true;
       const current = systemInfo?.version || '0.1.0';
-      void checkForUpdate(current).then((res) => {
+      void appUpdater.check(current).then((res) => {
         if (live && res.status === 'available') {
-          brain.notifyUpdate({ version: res.version, url: res.url });
+          brain.notifyUpdate({ version: res.version, url: res.url, canInstall: res.canInstall });
         }
       });
     }, 8000);

@@ -66,7 +66,7 @@ export function briefSections(b: Brief): { h: string; lines: string[] }[] {
     });
   } else out.push({ h: t('心情'), lines: [t('这段时间没写日记。')] });
   if (b.health.length) {
-    out.push({ h: t('健康'), lines: b.health.map((x) => t('{label} {n} 次，平均每个工作日 {avg} 次', x)) });
+    out.push({ h: t('提醒@@brief'), lines: b.health.map((x) => t('{label} {n} 次，平均每个工作日 {avg} 次', x)) });
   }
   if (b.fightMin) {
     const lines = [t('一起奋战了 {d}。', { d: dur(b.fightMin) })];

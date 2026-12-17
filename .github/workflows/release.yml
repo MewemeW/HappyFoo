@@ -24,14 +24,14 @@ jobs:
         include:
           - os: macos-latest
             target: aarch64-apple-darwin
-            bundles: dmg
+            updater_platform: darwin-aarch64
+            bundles: app,dmg
             artifact_name: HappyFoo-macos-arm64
-            bundle_path: src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
           - os: windows-latest
             target: x86_64-pc-windows-msvc
+            updater_platform: windows-x86_64
             bundles: nsis
             artifact_name: HappyFoo-windows-x64
-            bundle_path: src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -60,13 +60,90 @@ jobs:
         run: npm ci
 
       - name: Build desktop installer (${{ matrix.bundles }})
-        run: npm run desktop:build -- --ci --target "${{ matrix.target }}" --bundles "${{ matrix.bundles }}"
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          TAURI_SIGNING_PUBLIC_KEY: ${{ vars.TAURI_SIGNING_PUBLIC_KEY }}
+        run: |
+          if [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
+            UPDATER_CONF="${RUNNER_TEMP}/updater-build.json"
+            printf '{"bundle":{"createUpdaterArtifacts":true}}\n' > "${UPDATER_CONF}"
+            npm run desktop:build -- --ci --target "${{ matrix.target }}" --bundles "${{ matrix.bundles }}" --config "${UPDATER_CONF}"
+          else
+            echo "::warning::TAURI_SIGNING_PRIVATE_KEY is not set; building installers without signed updater artifacts."
+            npm run desktop:build -- --ci --target "${{ matrix.target }}" --bundles "${{ matrix.bundles }}"
+          fi
+
+      - name: Stage installer and updater artifacts
+        env:
+          BUILD_TARGET: ${{ matrix.target }}
+          UPDATER_PLATFORM: ${{ matrix.updater_platform }}
+        run: |
+          node --input-type=commonjs - <<'EOF'
+          const fs = require('node:fs');
+          const path = require('node:path');
+
+          const version = require('./package.json').version;
+          const target = process.env.BUILD_TARGET;
+          const platform = process.env.UPDATER_PLATFORM;
+          const bundleRoot = path.join('src-tauri', 'target', target, 'release', 'bundle');
+          const outDir = 'staged-release';
+          fs.rmSync(outDir, { recursive: true, force: true });
+          fs.mkdirSync(outDir, { recursive: true });
+
+          const list = (dir, pred) =>
+            fs.existsSync(dir) ? fs.readdirSync(dir).filter(pred).sort() : [];
+
+          if (platform.startsWith('darwin-')) {
+            const arch = target.startsWith('aarch64') ? 'aarch64' : 'x64';
+            const dmgDir = path.join(bundleRoot, 'dmg');
+            const dmgs = list(dmgDir, (f) => f.endsWith('.dmg'));
+            if (!dmgs.length) throw new Error(`No .dmg found in ${dmgDir}`);
+            for (const f of dmgs) fs.copyFileSync(path.join(dmgDir, f), path.join(outDir, f));
+
+            const macDir = path.join(bundleRoot, 'macos');
+            const tars = list(macDir, (f) => f.endsWith('.app.tar.gz'));
+            if (tars.length) {
+              const tarSrc = path.join(macDir, tars[0]);
+              const sigSrc = `${tarSrc}.sig`;
+              if (fs.existsSync(sigSrc)) {
+                const stagedTar = `HappyFoo_${version}_${arch}.app.tar.gz`;
+                const stagedSig = `${stagedTar}.sig`;
+                fs.copyFileSync(tarSrc, path.join(outDir, stagedTar));
+                fs.copyFileSync(sigSrc, path.join(outDir, stagedSig));
+                fs.writeFileSync(
+                  path.join(outDir, 'updater-platform.json'),
+                  JSON.stringify({ platform, file: stagedTar, sigFile: stagedSig }, null, 2),
+                );
+              }
+            }
+          } else if (platform.startsWith('windows-')) {
+            const nsisDir = path.join(bundleRoot, 'nsis');
+            const exes = list(nsisDir, (f) => f.endsWith('.exe'));
+            if (!exes.length) throw new Error(`No .exe found in ${nsisDir}`);
+            for (const f of exes) fs.copyFileSync(path.join(nsisDir, f), path.join(outDir, f));
+
+            const sigs = list(nsisDir, (f) => f.endsWith('.exe.sig'));
+            if (sigs.length) {
+              const sigName = sigs[0];
+              const exeName = sigName.slice(0, -4);
+              if (fs.existsSync(path.join(nsisDir, exeName))) {
+                fs.copyFileSync(path.join(nsisDir, sigName), path.join(outDir, sigName));
+                fs.writeFileSync(
+                  path.join(outDir, 'updater-platform.json'),
+                  JSON.stringify({ platform, file: exeName, sigFile: sigName }, null, 2),
+                );
+              }
+            }
+          }
+          EOF
+          ls -lh staged-release/
 
       - name: Upload installer artifact
         uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.artifact_name }}
-          path: ${{ matrix.bundle_path }}
+          path: staged-release/*
           if-no-files-found: error
 
   release:
@@ -96,8 +173,56 @@ jobs:
         with:
           path: release-artifacts
 
-      - name: List release assets
-        run: ls -lh release-artifacts/*/*
+      - name: Assemble release assets and latest.json
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          node --input-type=commonjs - <<'EOF'
+          const fs = require('node:fs');
+          const path = require('node:path');
+
+          const tag = process.env.RELEASE_TAG;
+          const version = tag.replace(/^[vV]/, '');
+          const repo = process.env.GITHUB_REPOSITORY;
+          const inRoot = 'release-artifacts';
+          const outDir = 'release-assets';
+          fs.rmSync(outDir, { recursive: true, force: true });
+          fs.mkdirSync(outDir, { recursive: true });
+
+          const platforms = {};
+          for (const entry of fs.readdirSync(inRoot, { withFileTypes: true })) {
+            if (!entry.isDirectory()) continue;
+            const dir = path.join(inRoot, entry.name);
+            for (const f of fs.readdirSync(dir)) {
+              if (f === 'updater-platform.json') continue;
+              fs.copyFileSync(path.join(dir, f), path.join(outDir, f));
+            }
+            const metaPath = path.join(dir, 'updater-platform.json');
+            if (fs.existsSync(metaPath)) {
+              const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+              const sig = fs.readFileSync(path.join(dir, meta.sigFile), 'utf8').trim();
+              platforms[meta.platform] = {
+                signature: sig,
+                url: `https://github.com/${repo}/releases/download/${tag}/${encodeURIComponent(meta.file)}`,
+              };
+            }
+          }
+
+          if (Object.keys(platforms).length > 0) {
+            const manifest = {
+              version,
+              notes: `HappyFoo ${tag}`,
+              pub_date: new Date().toISOString(),
+              platforms,
+            };
+            fs.writeFileSync(path.join(outDir, 'latest.json'), `${JSON.stringify(manifest, null, 2)}\n`);
+            console.log('Generated latest.json:\n' + JSON.stringify(manifest, null, 2));
+          } else {
+            console.log('No signed updater metadata found; skipping latest.json.');
+          }
+          EOF
+          ls -lh release-assets/
 
       - name: Create draft GitHub Release
         uses: softprops/action-gh-release@v3
@@ -108,5 +233,4 @@ jobs:
           generate_release_notes: true
           fail_on_unmatched_files: true
           files: |
-            release-artifacts/**/*.dmg
-            release-artifacts/**/*.exe
+            release-assets/*

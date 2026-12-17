@@ -137,7 +137,7 @@ export function WorkHours({ s, set }: FieldProps) {
   );
 }
 
-// ---------- 3. health reminders ----------
+// ---------- 3. reminders ----------
 export function Reminders({ s, set, simple }: FieldProps & { simple?: boolean }) {
   const sp = speciesOf(s);
   const [open, setOpen] = useState<string | null>(null);
@@ -249,7 +249,7 @@ export function Reminders({ s, set, simple }: FieldProps & { simple?: boolean })
         <input
           className="tm-input"
           value={label}
-          placeholder={t('再加一项，比如：看看远处')}
+          placeholder={t('再加一项，比如：查邮件、吃药、看看远处')}
           aria-label={t('新增提醒')}
           onChange={(e) => setLabel(e.target.value)}
           onKeyDown={(e) => {

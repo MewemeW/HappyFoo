@@ -119,11 +119,38 @@ function snapshot() {
 function scheduleSave() {
   window.clearTimeout(saveTimer);
   saveTimer = window.setTimeout(() => {
+    saveTimer = undefined;
     invoke('data_save', { json: snapshot() }).catch((e) => {
       console.error('HappyFoo: could not save data', e);
       recordError(e, 'data_save');
     });
   }, 400);
+}
+
+/** Flushes any pending localStorage mirror to data.json before relaunching for an update. */
+export async function flushDataSave(): Promise<void> {
+  if (!isDesktop || typeof window === 'undefined') return;
+  if (saveTimer !== undefined) {
+    window.clearTimeout(saveTimer);
+    saveTimer = undefined;
+  }
+  try {
+    await invoke('data_save', { json: snapshot() });
+  } catch (e) {
+    console.error('HappyFoo: could not flush data', e);
+    recordError(e, 'data_save');
+  }
+}
+
+/** True when the desktop build has an updater signing public key configured. */
+export async function isUpdaterReady(): Promise<boolean> {
+  if (!isDesktop) return false;
+  try {
+    return await invoke<boolean>('updater_ready');
+  } catch (e) {
+    recordError(e, 'updater_ready');
+    return false;
+  }
 }
 
 /**

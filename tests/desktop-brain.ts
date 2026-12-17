@@ -226,9 +226,10 @@ setLang('zh');
   setSim(new Date(2026, 5, 11, 17, 46, 0));
   brain.tick();
   assert.equal(brain.getSnapshot().queued, 2);
+  // by 18:01 the pre-off notice (due 17:45) has waited past its 5-minute window, so it is dropped
   setSim(new Date(2026, 5, 11, 18, 1, 0));
   brain.tick();
-  assert.equal(brain.getSnapshot().queued, 3);
+  assert.equal(brain.getSnapshot().queued, 2, 'stale offwork-pre must not be replayed');
   assert.equal(brain.getSnapshot().action, null);
   assert.equal(alerts.length, 0);
 
@@ -240,14 +241,9 @@ setLang('zh');
   assert.equal(alerts[0].kind, 'event');
 
   brain.respond('ok');
-  assert.equal(brain.getSnapshot().action?.kind, 'offwork-pre');
-  assert.equal(alerts.length, 2);
-  assert.equal(alerts[1].kind, 'offwork-pre');
-
-  brain.respond('ok');
   assert.equal(brain.getSnapshot().action?.kind, 'offwork');
-  assert.equal(alerts.length, 3);
-  assert.equal(alerts[2].kind, 'offwork');
+  assert.equal(alerts.length, 2);
+  assert.equal(alerts[1].kind, 'offwork');
 
   brain.respond('ok');
   assert.equal(brain.getSnapshot().action, null);
@@ -488,6 +484,47 @@ setLang('zh');
   assert.equal(alerts.length, 2);
   assert.equal(alerts[1].kind, 'event');
   console.log('8. Queued notices flush after ephemeral action expires passed');
+}
+
+// ---------- 9. Pre-off notice expires 5 min after it is due if 知道了 is not clicked ----------
+{
+  real = 0;
+  // shown at 17:45, left unanswered: gone at 17:50, and health reminders are no longer blocked
+  const a = makeSetup(new Date(2026, 5, 11, 17, 40, 0));
+  a.setSim(new Date(2026, 5, 11, 17, 45, 0));
+  a.brain.tick();
+  assert.equal(a.brain.getSnapshot().action?.kind, 'offwork-pre');
+  assert.equal(a.brain.getSnapshot().action?.expiresAt, new Date(2026, 5, 11, 17, 50, 0).getTime());
+  a.setSim(new Date(2026, 5, 11, 17, 49, 59));
+  a.brain.tick();
+  assert.equal(a.brain.getSnapshot().action?.kind, 'offwork-pre', 'still up within the 5-minute window');
+  a.setSim(new Date(2026, 5, 11, 17, 50, 0));
+  a.brain.tick();
+  assert.notEqual(a.brain.getSnapshot().action?.kind, 'offwork-pre', 'unanswered pre-off notice must expire after 5 min');
+  // the off-work notice itself still comes at 18:00
+  a.setSim(new Date(2026, 5, 11, 18, 0, 0));
+  a.brain.tick();
+  assert.equal(a.brain.getSnapshot().action?.kind, 'offwork');
+
+  // app opened after the window (17:52): the pre-off notice is not given late
+  const b = makeSetup(new Date(2026, 5, 11, 17, 52, 0));
+  b.brain.tick();
+  assert.notEqual(b.brain.getSnapshot().action?.kind, 'offwork-pre');
+  assert.equal(b.brain.getSnapshot().queued, 0);
+
+  // queued while hidden at 17:46, back at 17:48: shown, and still expires at 17:50
+  const c = makeSetup(new Date(2026, 5, 11, 17, 40, 0));
+  c.brain.setHidden(true);
+  c.setSim(new Date(2026, 5, 11, 17, 46, 0));
+  c.brain.tick();
+  assert.equal(c.brain.getSnapshot().queued, 1);
+  c.setSim(new Date(2026, 5, 11, 17, 48, 0));
+  c.brain.setHidden(false);
+  assert.equal(c.brain.getSnapshot().action?.kind, 'offwork-pre');
+  c.setSim(new Date(2026, 5, 11, 17, 50, 0));
+  c.brain.tick();
+  assert.notEqual(c.brain.getSnapshot().action?.kind, 'offwork-pre');
+  console.log('9. Pre-off notice expires after 5 min passed');
 }
 
 console.log('All desktop-brain tests passed!');

@@ -2,10 +2,11 @@
 import assert from 'node:assert/strict';
 import { Brain } from '../src/engine/brain';
 import { dayKey } from '../src/engine/dates';
-import { COMMUNITY, PUBLIC_REPO, PUBLIC_REPO_READY, buildIssueUrl, discussionsUrl, releasesUrl } from '../src/engine/links';
+import { COMMUNITY, PUBLIC_REPO, PUBLIC_REPO_READY, buildIssueUrl, discussionsUrl, releaseTagUrl, releasesUrl } from '../src/engine/links';
 import { Store } from '../src/engine/store';
 import { checkForUpdate, isNewerVersion } from '../src/engine/updater';
 import { isSafeExternalUrl, openExternal } from '../src/desktop/native';
+import { UpdaterController, type NativeUpdateHandle, type UpdateState } from '../src/desktop/updater';
 import { setLang } from '../src/i18n';
 
 let real = 0;
@@ -276,6 +277,8 @@ async function run() {
   assert.equal(COMMUNITY.discordUrl, '');
   assert.equal(discussionsUrl(), 'https://github.com/MewemeW/HappyFoo/discussions');
   assert.equal(releasesUrl(), 'https://github.com/MewemeW/HappyFoo/releases/latest');
+  assert.equal(releaseTagUrl('v0.2.0'), 'https://github.com/MewemeW/HappyFoo/releases/tag/v0.2.0');
+  assert.equal(releaseTagUrl('0.2.0'), 'https://github.com/MewemeW/HappyFoo/releases/tag/v0.2.0');
 
   const sampleDiag = 'HappyFoo 0.1.0\n系统：macOS 15.2（aarch64）\n宠物：Mitten\n最近的错误日志：无';
   const issueUrl = buildIssueUrl(sampleDiag);
@@ -300,6 +303,221 @@ async function run() {
   assert.equal(isSafeExternalUrl('https://github.com/a\nb'), false);
   await assert.rejects(() => openExternal('http://example.com'));
   console.log('4. Links, buildIssueUrl & URL safety passed');
+
+  // ---------- 5. UpdaterController (in-app download/install, fallback, retry, cleanup) ----------
+  {
+    const order: string[] = [];
+    const seenStates: UpdateState[] = [];
+    const handle1: NativeUpdateHandle = {
+      version: '0.2.0',
+      body: 'Night shift support',
+      async download(onEvent) {
+        order.push('download');
+        onEvent?.({ event: 'Started', data: { contentLength: 200 } });
+        onEvent?.({ event: 'Progress', data: { chunkLength: 100 } });
+        onEvent?.({ event: 'Progress', data: { chunkLength: 100 } });
+        onEvent?.({ event: 'Finished' });
+      },
+      async install() {
+        order.push('install');
+      },
+      async close() {
+        order.push('close');
+      },
+    };
+    const ctrl = new UpdaterController({
+      isDesktop: true,
+      isUpdaterReady: async () => true,
+      checkNative: async () => handle1,
+      checkGithub: async () => {
+        throw new Error('should not hit GitHub fallback when native succeeds');
+      },
+      flushData: async () => {
+        order.push('flushData');
+      },
+      relaunch: async () => {
+        order.push('relaunch');
+      },
+      recordError: () => {},
+    });
+    ctrl.subscribe(() => seenStates.push(ctrl.getSnapshot()));
+
+    const checked = await ctrl.check('0.1.0');
+    assert.deepEqual(checked, {
+      status: 'available',
+      version: '0.2.0',
+      url: 'https://github.com/MewemeW/HappyFoo/releases/tag/v0.2.0',
+      notes: 'Night shift support',
+      canInstall: true,
+    });
+
+    const installed = await ctrl.install();
+    assert.equal(installed, true);
+    // Data MUST flush before install() (Windows exits inside install()) and relaunch runs after
+    assert.deepEqual(order, ['download', 'flushData', 'install', 'close', 'relaunch']);
+    const pcts = seenStates.filter((s) => s.status === 'downloading').map((s) => s.progress);
+    assert.deepEqual(pcts, [null, 0, 50, 100]);
+    assert(seenStates.some((s) => s.status === 'installing'));
+  }
+
+  {
+    // Native check failure (e.g. missing latest.json) falls back to GitHub Releases with canInstall: false
+    const recorded: string[] = [];
+    const ctrl = new UpdaterController({
+      isDesktop: true,
+      isUpdaterReady: async () => true,
+      checkNative: async () => {
+        throw new Error('404 Not Found');
+      },
+      checkGithub: async () => ({
+        status: 'available',
+        version: '0.2.0',
+        url: releaseUrl,
+      }),
+      flushData: async () => {},
+      relaunch: async () => {},
+      recordError: (_err, ctx) => recorded.push(ctx ?? ''),
+    });
+    const res = await ctrl.check('0.1.0');
+    assert.deepEqual(res, { status: 'available', version: '0.2.0', url: releaseUrl, canInstall: false });
+    assert.deepEqual(recorded, ['updater:check']);
+  }
+
+  {
+    // Unconfigured pubkey skips checkNative and uses GitHub fallback cleanly
+    let nativeCalled = false;
+    const ctrl = new UpdaterController({
+      isDesktop: true,
+      isUpdaterReady: async () => false,
+      checkNative: async () => {
+        nativeCalled = true;
+        return null;
+      },
+      checkGithub: async () => ({ status: 'latest' }),
+      flushData: async () => {},
+      relaunch: async () => {},
+      recordError: () => {},
+    });
+    const res = await ctrl.check('0.1.0');
+    assert.equal(nativeCalled, false);
+    assert.deepEqual(res, { status: 'latest' });
+  }
+
+  {
+    // Failed download enters error state, releases handle, and retry fetches fresh handle & succeeds
+    let closedFirst = 0;
+    let attempt = 0;
+    let relaunched = 0;
+    const ctrl = new UpdaterController({
+      isDesktop: true,
+      isUpdaterReady: async () => true,
+      checkNative: async () => {
+        attempt++;
+        const n = attempt;
+        return {
+          version: '0.2.0',
+          async download() {
+            if (n === 1) throw new Error('network dropped');
+          },
+          async install() {},
+          async close() {
+            if (n === 1) closedFirst++;
+          },
+        };
+      },
+      checkGithub: async () => ({ status: 'unavailable' }),
+      flushData: async () => {},
+      relaunch: async () => {
+        relaunched++;
+      },
+      recordError: () => {},
+    });
+    await ctrl.check('0.1.0');
+    assert.equal(await ctrl.install(), false);
+    assert.equal(closedFirst, 1);
+    assert.equal(ctrl.getSnapshot().status, 'error');
+
+    // Retry succeeds with a fresh native handle
+    assert.equal(await ctrl.install(), true);
+    assert.equal(attempt, 2);
+    assert.equal(relaunched, 1);
+  }
+
+  {
+    // Re-checking closes previous unused native update resource
+    let closedCount = 0;
+    const makeHandle = (): NativeUpdateHandle => ({
+      version: '0.2.0',
+      async download() {},
+      async install() {},
+      async close() {
+        closedCount++;
+      },
+    });
+    const ctrl = new UpdaterController({
+      isDesktop: true,
+      isUpdaterReady: async () => true,
+      checkNative: async () => makeHandle(),
+      checkGithub: async () => ({ status: 'latest' }),
+      flushData: async () => {},
+      relaunch: async () => {},
+      recordError: () => {},
+    });
+    await ctrl.check('0.1.0');
+    await ctrl.check('0.1.0');
+    assert.equal(closedCount, 1, 'previous Update handle must be closed on re-check');
+  }
+  console.log('5. UpdaterController flow, fallback, retry & cleanup passed');
+
+  // ---------- 6. Brain in-app update bubble & progress states ----------
+  setLang('zh');
+  {
+    const brain = makeBrain();
+    let installClicks = 0;
+    const opened: string[] = [];
+    brain.onInstallUpdate(() => installClicks++);
+    brain.onOpenUrl((u) => opened.push(u));
+
+    assert.equal(brain.notifyUpdate({ version: '0.2.0', url: releaseUrl, canInstall: true }), true);
+    assert.deepEqual(
+      brain.getSnapshot().action?.buttons?.map((b) => [b.id, b.label]),
+      [
+        ['install', '立即更新'],
+        ['later', '先不了'],
+      ],
+    );
+
+    // Clicking 'install' invokes onInstallUpdate and switches to non-dismissible downloading bubble
+    brain.respond('install');
+    assert.equal(installClicks, 1);
+    assert.equal(brain.getSnapshot().action?.kind, 'update');
+    assert.equal(brain.getSnapshot().action?.buttons, undefined);
+    assert(brain.getSnapshot().action?.lines?.[0].includes('正在下载'));
+
+    // Poking or fullscreen must not wipe active downloading bubble
+    brain.poke();
+    assert.equal(brain.getSnapshot().action?.kind, 'update');
+    brain.setFullscreen(true);
+    assert.equal(brain.getSnapshot().action?.kind, 'update');
+    brain.setFullscreen(false);
+
+    // Live progress & installing states
+    brain.setUpdateProgress({ version: '0.2.0', url: releaseUrl, phase: 'downloading', progress: 42 });
+    assert(brain.getSnapshot().action?.lines?.[0].includes('42%'));
+    brain.setUpdateProgress({ version: '0.2.0', url: releaseUrl, phase: 'installing' });
+    assert(brain.getSnapshot().action?.lines?.[0].includes('正在安装并重启'));
+
+    // Error state offers retry, manual download, and later
+    brain.setUpdateProgress({ version: '0.2.0', url: releaseUrl, phase: 'error' });
+    assert.deepEqual(
+      brain.getSnapshot().action?.buttons?.map((b) => b.id),
+      ['install', 'open', 'later'],
+    );
+    brain.respond('open');
+    assert.deepEqual(opened, [releaseUrl]);
+    assert.equal(brain.getSnapshot().action, null);
+  }
+  console.log('6. Brain in-app update bubble & progress states passed');
 
   console.log('All updater tests passed!');
 }
