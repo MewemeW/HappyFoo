@@ -21,6 +21,10 @@ use std::{
     fs,
     path::PathBuf,
     process::Command,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
     thread,
     time::{Duration, Instant, SystemTime},
 };
@@ -143,29 +147,87 @@ fn quit(app: AppHandle) {
     app.exit(0);
 }
 
-/// Cover the main screen, minus the menu bar and Dock (macOS) or the taskbar (Windows).
-fn cover_work_area(win: &WebviewWindow) -> tauri::Result<()> {
-    if let Some(m) = win.primary_monitor()? {
-        let area = m.work_area();
-        win.set_position(area.position)?;
-        win.set_size(area.size)?;
-    }
-    Ok(())
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WorkAreaRect {
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
 }
 
-/// macOS: stay on every Space and float over full-screen apps too.
-#[cfg(target_os = "macos")]
-fn float_everywhere(win: &WebviewWindow) {
-    use objc2::{msg_send, runtime::AnyObject};
-    if let Ok(ns) = win.ns_window() {
-        let ns = ns as *mut AnyObject;
-        // canJoinAllSpaces | stationary | ignoresCycle | fullScreenAuxiliary
-        let extra: usize = 1 | (1 << 4) | (1 << 6) | (1 << 8);
-        unsafe {
-            let cur: usize = msg_send![ns, collectionBehavior];
-            let _: () = msg_send![ns, setCollectionBehavior: cur | extra];
-        }
+impl WorkAreaRect {
+    fn near(self, other: Self, tol: u32) -> bool {
+        self.x.abs_diff(other.x) <= tol
+            && self.y.abs_diff(other.y) <= tol
+            && self.width.abs_diff(other.width) <= tol
+            && self.height.abs_diff(other.height) <= tol
     }
+}
+
+/// Decides whether the overlay window should be repositioned/resized to `target`.
+/// Re-syncs when the primary monitor's work area changed (e.g. external displays plugged/unplugged
+/// or resolution/Dock changed), or when the OS moved the window away from `target` by > 2 px.
+fn should_resync_work_area(
+    last_target: Option<WorkAreaRect>,
+    current_window: Option<WorkAreaRect>,
+    target: WorkAreaRect,
+) -> bool {
+    if last_target != Some(target) {
+        return true;
+    }
+    match current_window {
+        Some(cur) => !cur.near(target, 2),
+        None => false,
+    }
+}
+
+/// Cover the primary screen's work area (minus menu bar/Dock on macOS or taskbar on Windows),
+/// updating position and size only when the work area changed or the window drifted off-area.
+fn sync_work_area(
+    win: &WebviewWindow,
+    last_area: &Mutex<Option<WorkAreaRect>>,
+) -> tauri::Result<bool> {
+    let Some(m) = win.primary_monitor()? else {
+        return Ok(false);
+    };
+    let area = m.work_area();
+    let target = WorkAreaRect {
+        x: area.position.x,
+        y: area.position.y,
+        width: area.size.width,
+        height: area.size.height,
+    };
+    let current = match (win.outer_position(), win.outer_size()) {
+        (Ok(p), Ok(s)) => Some(WorkAreaRect { x: p.x, y: p.y, width: s.width, height: s.height }),
+        _ => None,
+    };
+    let prev = *last_area.lock().unwrap_or_else(|e| e.into_inner());
+    if !should_resync_work_area(prev, current, target) {
+        return Ok(false);
+    }
+    win.set_position(area.position)?;
+    win.set_size(area.size)?;
+    *last_area.lock().unwrap_or_else(|e| e.into_inner()) = Some(target);
+    Ok(true)
+}
+
+/// macOS: stay on every Space and float over full-screen apps too. Must run on the main thread.
+#[cfg(target_os = "macos")]
+fn float_everywhere(win: &WebviewWindow, order_front: bool) {
+    if let Ok(ns) = win.ns_window() {
+        platform_macos::apply_floating_window(ns, order_front);
+    }
+}
+
+/// Re-syncs monitor work area and (on macOS) re-asserts floating Space behavior on the main thread.
+fn reassert_window_on_main(win: &WebviewWindow, last_area: &Arc<Mutex<Option<WorkAreaRect>>>) {
+    let win_main = win.clone();
+    let area_main = Arc::clone(last_area);
+    let _ = win.run_on_main_thread(move || {
+        let _ = sync_work_area(&win_main, &area_main);
+        #[cfg(target_os = "macos")]
+        float_everywhere(&win_main, true);
+    });
 }
 
 // ---------- watcher thread ----------
@@ -176,16 +238,34 @@ struct Cursor {
     y: f64,
 }
 
-/// Every 30 ms: where the cursor is, in page coordinates.
-/// Every ~1 s: system idle time, lock/fullscreen/meeting state changes, and wake events.
-fn watch(win: WebviewWindow) {
+/// Every 30 ms: where the cursor is, in page coordinates (plus delayed Space-switch re-assert).
+/// Every ~1 s: system idle time, lock/fullscreen/meeting state changes, wake events, and monitor work-area sync.
+fn watch(
+    win: WebviewWindow,
+    last_area: Arc<Mutex<Option<WorkAreaRect>>>,
+    reassert_gen: Arc<AtomicU64>,
+) {
     thread::spawn(move || {
         let mut last: Option<Cursor> = None;
         let mut tracker = system::SystemTracker::new(SystemTime::now(), Instant::now());
         let mut tick: u32 = 0;
+        let mut seen_gen = reassert_gen.load(Ordering::Relaxed);
+        let mut settle_countdown: u8 = 0;
         loop {
             thread::sleep(Duration::from_millis(30));
             tick = tick.wrapping_add(1);
+            let cur_gen = reassert_gen.load(Ordering::Relaxed);
+            if cur_gen != seen_gen {
+                seen_gen = cur_gen;
+                // Follow up once ~300 ms after a macOS Space/display notification so
+                // full-screen transition animations cannot leave the window hidden behind.
+                settle_countdown = 10;
+            } else if settle_countdown > 0 {
+                settle_countdown -= 1;
+                if settle_countdown == 0 {
+                    reassert_window_on_main(&win, &last_area);
+                }
+            }
             if let (Ok(c), Ok(p), Ok(s)) = (win.cursor_position(), win.inner_position(), win.scale_factor()) {
                 let now = Cursor { x: (c.x - p.x as f64) / s, y: (c.y - p.y as f64) / s };
                 if last != Some(now) {
@@ -194,6 +274,17 @@ fn watch(win: WebviewWindow) {
                 }
             }
             if tick.is_multiple_of(33) {
+                let win_main = win.clone();
+                let area_main = Arc::clone(&last_area);
+                let _ = win.run_on_main_thread(move || {
+                    let changed = sync_work_area(&win_main, &area_main).unwrap_or(false);
+                    #[cfg(target_os = "macos")]
+                    if changed {
+                        float_everywhere(&win_main, true);
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    let _ = changed;
+                });
                 let _ = win.emit("hf-idle", system::idle_seconds());
                 let state = system::poll_system_state();
                 let events = tracker.update(state, SystemTime::now(), Instant::now());
@@ -249,14 +340,59 @@ pub fn run() {
                 .focused(false)
                 .visible(false)
                 .build()?;
-            cover_work_area(&win)?;
+            let last_area = Arc::new(Mutex::new(None));
+            let reassert_gen = Arc::new(AtomicU64::new(0));
+            let _ = sync_work_area(&win, &last_area)?;
             win.set_ignore_cursor_events(true)?;
             #[cfg(target_os = "macos")]
-            float_everywhere(&win);
+            float_everywhere(&win, false);
             win.show()?;
-            watch(win);
+            #[cfg(target_os = "macos")]
+            {
+                float_everywhere(&win, true);
+                let obs_win = win.clone();
+                let obs_area = Arc::clone(&last_area);
+                let obs_gen = Arc::clone(&reassert_gen);
+                platform_macos::install_space_and_screen_observers(move || {
+                    reassert_window_on_main(&obs_win, &obs_area);
+                    obs_gen.fetch_add(1, Ordering::Relaxed);
+                });
+            }
+            watch(win, last_area, reassert_gen);
             Ok(())
         })
         .run(tauri::generate_context!())
         .expect("error while running HappyFoo");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn work_area_resync_detects_display_changes_and_drift_without_rounding_churn() {
+        let external = WorkAreaRect { x: 0, y: 25, width: 2560, height: 1415 };
+        let builtin = WorkAreaRect { x: 0, y: 38, width: 1512, height: 944 };
+
+        // Initial sync always runs.
+        assert!(should_resync_work_area(None, None, external));
+
+        // Exact match or 1-2px Retina rounding does not churn.
+        assert!(!should_resync_work_area(Some(external), Some(external), external));
+        assert!(!should_resync_work_area(
+            Some(external),
+            Some(WorkAreaRect { x: 0, y: 26, width: 2560, height: 1414 }),
+            external,
+        ));
+
+        // External monitors unplugged -> primary work area changed to built-in display.
+        assert!(should_resync_work_area(Some(external), Some(external), builtin));
+
+        // OS silently shifted the window off-area while target work area stayed the same.
+        assert!(should_resync_work_area(
+            Some(builtin),
+            Some(WorkAreaRect { x: -1920, y: 38, width: 1512, height: 944 }),
+            builtin,
+        ));
+    }
 }

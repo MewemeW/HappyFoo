@@ -12,10 +12,11 @@ use crate::system::{
     SystemState, WindowSnapshot,
 };
 use objc2::rc::autoreleasepool;
-use objc2::runtime::{AnyClass, AnyObject};
-use objc2::msg_send;
+use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel};
+use objc2::{msg_send, sel};
 use std::ffi::{c_char, c_void, CStr};
 use std::process::Command;
+use std::sync::OnceLock;
 
 const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
 const K_CF_NUMBER_SINT32_TYPE: isize = 3;
@@ -413,9 +414,160 @@ pub fn os_version() -> String {
     })
 }
 
+/// Clean `NSWindowCollectionBehavior` bitmask for a desktop pet that stays on every Space
+/// and floats over full-screen apps without conflicting with mutually exclusive AppKit flags:
+/// - `CanJoinAllSpaces` (`1 << 0`), never combined with `MoveToActiveSpace` (`1 << 1`)
+/// - `Stationary` (`1 << 4`), never combined with `Managed` (`1 << 2`) or `Transient` (`1 << 3`)
+/// - `IgnoresCycle` (`1 << 6`), never combined with `ParticipatesInCycle` (`1 << 5`)
+/// - `FullScreenAuxiliary` (`1 << 8`), never combined with `FullScreenPrimary` (`1 << 7`) or `FullScreenNone` (`1 << 9`)
+pub const FLOAT_COLLECTION_BEHAVIOR: usize = (1 << 0) | (1 << 4) | (1 << 6) | (1 << 8);
+
+/// `NSStatusWindowLevel` (`kCGStatusWindowLevel` = 25): stays above normal and full-screen app
+/// windows across Space transitions while remaining below native popup menus (101) and lock screen (1000).
+pub const NS_STATUS_WINDOW_LEVEL: isize = 25;
+
+/// Configures an `NSWindow` pointer so it stays visible across all macOS Spaces and full-screen apps
+/// without hiding on app deactivation or stealing focus. Must be called on the main thread.
+pub fn apply_floating_window(ns_window: *mut c_void, order_front: bool) {
+    if ns_window.is_null() {
+        return;
+    }
+    autoreleasepool(|_| unsafe {
+        let ns = ns_window as *mut AnyObject;
+        let _: () = msg_send![ns, setCollectionBehavior: FLOAT_COLLECTION_BEHAVIOR];
+        let _: () = msg_send![ns, setLevel: NS_STATUS_WINDOW_LEVEL];
+        let _: () = msg_send![ns, setHidesOnDeactivate: Bool::NO];
+        if order_front {
+            let _: () = msg_send![ns, orderFrontRegardless];
+        }
+    });
+}
+
+static SPACE_SCREEN_CALLBACK: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
+static SPACE_OBSERVER_CLASS: OnceLock<&'static AnyClass> = OnceLock::new();
+
+fn observer_class() -> Option<&'static AnyClass> {
+    if let Some(&cls) = SPACE_OBSERVER_CLASS.get() {
+        return Some(cls);
+    }
+    let superclass = AnyClass::get(c"NSObject")?;
+    let cls = if let Some(existing) = AnyClass::get(c"HappyFooSpaceObserver") {
+        existing
+    } else {
+        let mut builder = ClassBuilder::new(c"HappyFooSpaceObserver", superclass)?;
+        unsafe extern "C" fn on_space_or_screen_changed(
+            _this: *mut AnyObject,
+            _cmd: Sel,
+            _notif: *mut AnyObject,
+        ) {
+            if let Some(cb) = SPACE_SCREEN_CALLBACK.get() {
+                cb();
+            }
+        }
+        unsafe {
+            builder.add_method(
+                sel!(onSpaceOrScreenChanged:),
+                on_space_or_screen_changed as unsafe extern "C" fn(*mut AnyObject, Sel, *mut AnyObject),
+            );
+        }
+        builder.register()
+    };
+    let _ = SPACE_OBSERVER_CLASS.set(cls);
+    Some(cls)
+}
+
+/// Registers process-lifetime observers for macOS Space switches
+/// (`NSWorkspaceActiveSpaceDidChangeNotification`) and display reconfigurations
+/// (`NSApplicationDidChangeScreenParametersNotification`).
+pub fn install_space_and_screen_observers<F>(on_change: F)
+where
+    F: Fn() + Send + Sync + 'static,
+{
+    if SPACE_SCREEN_CALLBACK.set(Box::new(on_change)).is_err() {
+        return;
+    }
+    autoreleasepool(|_| unsafe {
+        let Some(cls) = observer_class() else {
+            return;
+        };
+        let observer: *mut AnyObject = msg_send![cls, new];
+        if observer.is_null() {
+            return;
+        }
+        // Observer intentionally lives for the lifetime of the app process.
+        if let Some(ws_cls) = AnyClass::get(c"NSWorkspace") {
+            let ws: *mut AnyObject = msg_send![ws_cls, sharedWorkspace];
+            if !ws.is_null() {
+                let ws_nc: *mut AnyObject = msg_send![ws, notificationCenter];
+                if !ws_nc.is_null() {
+                    if let Some(name) = cf_string("NSWorkspaceActiveSpaceDidChangeNotification") {
+                        let _: () = msg_send![
+                            ws_nc,
+                            addObserver: observer,
+                            selector: sel!(onSpaceOrScreenChanged:),
+                            name: name.as_ptr() as *const AnyObject,
+                            object: std::ptr::null::<AnyObject>()
+                        ];
+                    }
+                }
+            }
+        }
+        if let Some(nc_cls) = AnyClass::get(c"NSNotificationCenter") {
+            let nc: *mut AnyObject = msg_send![nc_cls, defaultCenter];
+            if !nc.is_null() {
+                if let Some(name) = cf_string("NSApplicationDidChangeScreenParametersNotification") {
+                    let _: () = msg_send![
+                        nc,
+                        addObserver: observer,
+                        selector: sel!(onSpaceOrScreenChanged:),
+                        name: name.as_ptr() as *const AnyObject,
+                        object: std::ptr::null::<AnyObject>()
+                    ];
+                }
+            }
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn macos_float_collection_behavior_has_no_conflicting_flags() {
+        const CAN_JOIN_ALL_SPACES: usize = 1 << 0;
+        const MOVE_TO_ACTIVE_SPACE: usize = 1 << 1;
+        const MANAGED: usize = 1 << 2;
+        const TRANSIENT: usize = 1 << 3;
+        const STATIONARY: usize = 1 << 4;
+        const PARTICIPATES_IN_CYCLE: usize = 1 << 5;
+        const IGNORES_CYCLE: usize = 1 << 6;
+        const FULL_SCREEN_PRIMARY: usize = 1 << 7;
+        const FULL_SCREEN_AUXILIARY: usize = 1 << 8;
+        const FULL_SCREEN_NONE: usize = 1 << 9;
+
+        assert_ne!(FLOAT_COLLECTION_BEHAVIOR & CAN_JOIN_ALL_SPACES, 0);
+        assert_ne!(FLOAT_COLLECTION_BEHAVIOR & STATIONARY, 0);
+        assert_ne!(FLOAT_COLLECTION_BEHAVIOR & IGNORES_CYCLE, 0);
+        assert_ne!(FLOAT_COLLECTION_BEHAVIOR & FULL_SCREEN_AUXILIARY, 0);
+
+        let forbidden = MOVE_TO_ACTIVE_SPACE
+            | MANAGED
+            | TRANSIENT
+            | PARTICIPATES_IN_CYCLE
+            | FULL_SCREEN_PRIMARY
+            | FULL_SCREEN_NONE;
+        assert_eq!(FLOAT_COLLECTION_BEHAVIOR & forbidden, 0);
+        assert_eq!(NS_STATUS_WINDOW_LEVEL, 25);
+    }
+
+    #[test]
+    fn macos_observer_class_registers_cleanly() {
+        let cls1 = observer_class();
+        let cls2 = observer_class();
+        assert!(cls1.is_some());
+        assert_eq!(cls1, cls2);
+    }
 
     #[test]
     fn macos_os_version_is_non_empty() {
