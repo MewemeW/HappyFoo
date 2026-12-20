@@ -80,6 +80,15 @@ const en: Record<string, string> = {
 
   // calendar
   '节假日、调休和你自己的日子。': 'Holidays, make-up workdays and your own days.',
+  '点击切换下班 / 节日倒计时': 'Click to switch between off-work and holiday countdown',
+  日历视图: 'Calendar view',
+  拼贴: 'Bento',
+  月历: 'Month',
+  本月心情日记记录进度: 'Monthly mood diary progress',
+  本月尚未开始: 'Month hasn’t started yet',
+  '已记 {done} / {total}': 'Logged {done} / {total}',
+  数据说明: 'Data sources',
+  '{n} 件事': '{n} plans',
   回到今天: 'Back to today',
   休: 'Off',
   班: 'Work',
